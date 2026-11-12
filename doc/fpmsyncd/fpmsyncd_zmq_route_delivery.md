@@ -56,6 +56,7 @@
 | 0.1 | Jul 27 2026 | Deepak Singhal  | Initial HLD — producer-side route delivery, chunked drain, event-driven heap release, STATE_DB telemetry; component A/B results. |
 | 0.2 | Aug 31 2026 | Deepak Singhal  | Heap reclaim moved from an fpmsyncd-managed idle-edge release (tcmalloc) to allocator-managed background reclaim (jemalloc `background_thread`), per the A/B in Appendix A.2; heap telemetry dropped in favour of a startup check. Review feedback: ZMQ-path applicability and Redis-path invariant, coalescing stated as Redis parity with an explicit `(table, key)` key and cross-table drain fairness, FPM offload-reply placement, zebra's unconditional RIB re-drive as the recovery basis, and the consumer-side design noted as landed upstream. |
 | 0.3 | Sep 16 2026 | Deepak Singhal  | Byte cap dropped; the entry cap bounds a chunk and the send path enforces its own 16 MiB ceiling (§7.4, §7.5, §9.3). Warm and fast restart made mutually exclusive with the ZMQ route path, validated at startup (§7.1, §10, §12, §13.1). Liveness clock stated per table, measured from the later of the last success and the oldest pending arrival (§7.6). `warnFraction` added to the knob table; `routes_lost_total` restated as entries stranded by a deliberate exit, with R1 aligned to it (§5.1, §9.3). |
+| 0.4 | Nov 2026 | Deepak Singhal  | Aligned with the landed implementation. Warm restart hands the route tables from the coalescer to reconcile (§7.1, §10, §12). Recovery stated as the bgp container restart plus BGP re-convergence (§7.6, §10). `routes_lost_total` covers every send-thread exit; `STALLED` health defined by `warnFraction` (§9.3.1). Heap reclaim verified at build time (§7.8.3). FPM offload-reply placement, R9, deployment scope (T1 and above), unit-test table, change map and references updated. |
 
 ---
 
@@ -82,6 +83,10 @@ deliberate: #28369 is a failure of the ZMQ send path under socket back-pressure,
 path absorbs the same burst through a shared pipeline with server-side dedup (§7.2), so the thread
 and map belong where the problem lives.
 
+**Deployment target — T1 and above.** Recovery from a deliberate assert rests on topology redundancy
+(§7.6), so the design targets T1 and higher tiers, where peers carry traffic while a device's
+routing container restarts.
+
 **Out of scope:** the *consumer* side (orchagent route ingestion), designed separately in
 [sonic-net/SONiC #2328](https://github.com/sonic-net/SONiC/pull/2328) and already implemented
 upstream; §7.9 places the two designs side by side. They are architecturally independent — this
@@ -104,7 +109,7 @@ No change to ZMQ HWM configuration or the single-message size ceiling.
 | **Coalescing** | Collapsing multiple updates for the **same key** into one, keeping only the latest (last-writer-wins). |
 | **LWW** | Last-Writer-Wins — the map-merge policy: a later op for a key overwrites the earlier one. |
 | **HWM** | High-Water-Mark (see SNDHWM/RCVHWM). |
-| **RIB replay** | fpmsyncd's route replay after a restart — on FPM reconnect zebra re-drives the **entire** RIB unconditionally (not only routes it believes are unacknowledged) and fpmsyncd re-produces the routes. |
+| **RIB replay** | The full route download fpmsyncd receives after a restart. The bgp container (zebra, bgpd, fpmsyncd) restarts together; BGP re-converges, zebra rebuilds its RIB and streams every route to the new fpmsyncd, which re-produces them. |
 | **RSS** | Resident Set Size — physical memory a process holds, as seen by the OS. |
 | **glibc arena / auto-trim** | The heap region glibc allocates from, and its automatic reclaim: the arena contracts **only from the top**, and only once the free region at the top crosses a threshold, so free pages below a live allocation stay resident. |
 | **jemalloc** | The allocator fpmsyncd links. Returns freed pages to the OS on a **decay** schedule and, with `background_thread` enabled, does that work on its own thread rather than on whichever application thread happened to call `free()`. |
@@ -194,7 +199,7 @@ choice (§7) guarded by a test (§13).
 
 - **R1.** fpmsyncd **shall not** silently drop a route update: in a recoverable regime the number of
   route updates lost **shall** be zero, and a deliberate assert-and-restart (R6) **shall** report the
-  count it strands (§9.3.1) before zebra's full RIB re-drive on reconnect re-delivers them.
+  count it strands (§9.3.1), and the RIB replay after the restart (§3) re-delivers them.
 - **R2.** The producer **shall** retain un-sent route updates and retry them when the socket is
   not writable, rather than dropping them.
 - **R3.** Route ingest (the FPM netlink read path) **shall not** block on the ZMQ socket.
@@ -213,9 +218,9 @@ choice (§7) guarded by a test (§13).
 
 ### 5.2 Non-functional
 
-- **R9.** Telemetry publication **shall not** prevent fpmsyncd from starting, or crash it, if
-  STATE_DB is unreachable at startup; publication **shall** degrade gracefully and resume once
-  STATE_DB is reachable.
+- **R9.** If STATE_DB is unreachable at startup, fpmsyncd **shall** still start and deliver routes.
+  Telemetry is disabled for that process lifetime and the condition is logged; the next fpmsyncd
+  start restores it.
 - **R10.** The `swss-common` change **shall** remain route-agnostic, so other producers using that
   library are unaffected.
 - **R11.** Heap reclaim **shall not** measurably reduce route-delivery throughput, including while
@@ -312,10 +317,9 @@ With the path disabled, fpmsyncd runs as it does today — the original producer
 thread alone. Every route and label-route write site reaches the wire through the same pair of
 funnels.
 
-Warm restart is handled by exclusion. The ZMQ route path is mutually exclusive with warm and fast
-restart, and startup validation rejects the combination. A reconcile and the send thread therefore
-belong to separate process lifetimes. The send thread owns the ZMQ socket alone, for the whole
-process lifetime.
+**Warm restart is a hand-off.** A cold start gives the route tables to the send thread. A warm
+start hands them to reconcile on the main thread for the whole process lifetime, so one writer owns
+the route tables at a time (§10).
 
 ### 7.2 Coalescing from the async send thread
 
@@ -353,9 +357,10 @@ same instant for the second to overwrite the first.
   wire means a longer send, more arrivals during that send, and more coalescing. The mechanism
   strengthens precisely when the wire is under pressure.
 
-**FPM offload reply.** The reply to zebra goes out **after** the update reaches the producer, so it
-corresponds to work fpmsyncd has taken custody of. (With `suppress-fib-pending` enabled the
-programming response from orchagent drives the reply instead, and that path stays as it is.)
+**FPM offload reply.** fpmsyncd sends the reply to zebra on the ingest path when it accepts a route,
+ahead of the hand-off to the coalescer. This design keeps the existing reply placement. (With
+`suppress-fib-pending` enabled the programming response from orchagent drives the reply instead, and
+that path stays as it is.)
 
 **Design choice — dwell comes from send duration.** A Nagle-style "hold the map N ms" timer adds
 coalescing in the light-load gap between sends, where wire load is already low, and it spends
@@ -449,15 +454,15 @@ in place, and a genuine stall stays bounded.
   table that owes work its own clock while another table drains. Once that age passes `tFailMs`, or
   total map depth passes `mMax`, the producer writes a **sticky STATE_DB assert record** and exits
   for recovery. The record survives the exit and counts the stranded entries into
-  `routes_lost_total`, so the loss is reported.
+  `routes_lost_total`, so the loss is reported. The same counter records entries left undelivered
+  whenever the send thread stops (assert, warm-restart hand-off, or shutdown).
 
-**How the restart recovers routes that were only in the map.** Recovery rests on zebra's
-**unconditional full re-drive** on FPM reconnect: re-establishing the connection resets the
-per-destination "already sent to FPM" marker across the entire RIB and re-enqueues every destination
-as a fresh route-install. Its unconditional scope is what matters here. Routes parked in the map are
-ones zebra already considers delivered, since they went down FPM and were replied to. A selective
-resend would pass over them. A full re-drive carries them along with everything else, so the failure
-path converges and the loss is reported (R6).
+**How the restart recovers routes that were only in the map.** fpmsyncd is a critical process of
+the bgp container, so its exit restarts the container: zebra, bgpd and fpmsyncd start fresh
+together. BGP re-converges with its peers, zebra rebuilds the RIB, and the new fpmsyncd receives
+every route over FPM. Routes that were parked in the map arrive again with the rest of the table,
+so the failure path converges and the loss is reported (R6). Peers carry traffic during the restart,
+which is why the design targets T1 and above (§2).
 
 ### 7.7 Send-thread state machine
 
@@ -470,7 +475,7 @@ Figure 5 is the send thread's lifecycle — the single place all of §7.3–7.6 
 A successful chunk advances to the next one, or returns to <code>Waiting</code> when the map empties;
 a failed chunk backs off and is retried from the map; and a stall beyond <code>tFailMs</code> or a
 depth over <code>mMax</code> leaves the loop for the assert path (sticky record → process exit →
-RIB re-drive). The wait is timed, so telemetry and the liveness clock advance through an idle
+container restart → RIB replay). The wait is timed, so telemetry and the liveness clock advance through an idle
 period. <b>Colour legend:</b> green = normal delivery, red =
 congestion / failure path; cream = steady states.</p>
 
@@ -515,9 +520,11 @@ this design targets and is left as optional future work (§14).
 
 #### 7.8.3 Operational notes
 
-**Startup check.** Background reclaim can silently fail to take effect, returning the daemon to the
-ratcheting behavior this design removes. fpmsyncd therefore verifies at startup that reclaim is
-active and logs an error otherwise, so the regression is reported at startup.
+**Build-time check.** Background reclaim can silently fail to take effect, returning the daemon to
+the ratcheting behavior this design removes. The reclaim setting is embedded in the fpmsyncd binary,
+and the build's `make check` step verifies that the binary links jemalloc and carries
+`background_thread:true`, so a regression fails the build. (Sanitizer builds, which bring their own
+allocator, skip the check.)
 
 **Coexistence.** Each process links exactly one allocator at build time and owns its own address
 space, so this selects *which* allocator fpmsyncd uses. Per-process allocator choice is already
@@ -548,21 +555,22 @@ consumer, at opposite ends of the same pipe.
 The producer publishes one STATE_DB table (read-only, debug-first) plus a sticky assert record.
 Full schema, ABNF, and examples are in §9 (Configuration and Management, DB section) so vendors and
 operators have one home for the contract. The **on-call one-liner**: read `health` first, then
-`routes_lost_total` — `0` in steady state, and non-zero only alongside an `assert_total` bump that
-names the deliberate exit which stranded them.
+`routes_lost_total` — `0` in steady state; a non-zero value counts entries the send thread left
+undelivered when it stopped, and `assert_total` names a deliberate exit.
 
-Heap behavior is covered by the startup check (§7.8). The allocator owns reclaim, so the symptom the
-design targets — steady-state RSS — is already visible to existing process and container monitoring.
-The startup check reports the one failure mode that monitoring would miss: reclaim sitting inactive.
+Heap behavior is covered by the build-time check (§7.8.3). The allocator owns reclaim, so the
+symptom the design targets — steady-state RSS — is already visible to existing process and container
+monitoring. The build-time check catches the one failure mode that monitoring would miss: reclaim
+sitting inactive.
 
 ### 7.11 Repository / component change map
 
 | Repo | Component | Change |
 |---|---|---|
-| `sonic-swss-common` | ZMQ producer client | Generic send-path overflow guard + a clamped retry-config setter (max attempts and backoff ceiling) + send-path counters (raw blips, blips absorbed, max backoff). **No route-specific logic.** Landed in [sonic-swss-common #1233](https://github.com/sonic-net/sonic-swss-common/pull/1233). |
-| `sonic-swss` | `fpmsyncd` — new coalescing send component | Coalescing map + dedicated send thread + chunked, table-fair drain + inner blip-absorber wiring + outer retry + episode hysteresis + assert/liveness + route STATE_DB telemetry. |
-| `sonic-swss` | `fpmsyncd` — route sync path | Funnels the steady-state route/label-route write path through the coalescer when the ZMQ path is enabled; sends the FPM offload reply after the producer hand-off. |
-| `sonic-swss` | fpmsyncd build + `docker-fpm-frr` | Link jemalloc and enable background reclaim; startup check that it is active. |
+| `sonic-swss-common` | ZMQ producer client | Generic send-path blip absorber with a retry-backoff overflow clamp + a clamped retry-config setter (max attempts and backoff ceiling) + send-path counters (raw blips, blips absorbed, max backoff). **No route-specific logic.** Landed in [sonic-swss-common #1233](https://github.com/sonic-net/sonic-swss-common/pull/1233). |
+| `sonic-swss` | `fpmsyncd` — new coalescing send component | Coalescing map + dedicated send thread + chunked, table-fair drain + inner blip-absorber wiring + outer retry + episode hysteresis + assert/liveness + route STATE_DB telemetry. Landed in [sonic-swss #4855](https://github.com/sonic-net/sonic-swss/pull/4855). |
+| `sonic-swss` | `fpmsyncd` — route sync path | Funnels the steady-state route/label-route write path through the coalescer when the ZMQ path is enabled; retires the coalescer at warm-restart start. Landed in [sonic-swss #4855](https://github.com/sonic-net/sonic-swss/pull/4855). |
+| `sonic-swss` | fpmsyncd build | Link jemalloc with background reclaim embedded in the binary; build-time check that it is present. Landed in [sonic-swss #4993](https://github.com/sonic-net/sonic-swss/pull/4993). |
 
 Components are named by the role they play, so the map stays accurate as implementation names settle
 in code review.
@@ -638,7 +646,7 @@ routes_sent_total          = 1*DIGIT      ; routes that crossed the wire (monoto
 routes_coalesced_total     = 1*DIGIT      ; inputs collapsed before the wire (efficiency win)
 chunks_sent_total          = 1*DIGIT      ; wire messages sent (feeds avg_chunk_fill)
 congestion_episodes_total  = 1*DIGIT      ; real episodes (hysteresis-gated; blips excluded)
-routes_lost_total          = 1*DIGIT      ; entries stranded by a deliberate exit; 0 in steady state
+routes_lost_total          = 1*DIGIT      ; entries undelivered when the send thread stops; 0 in steady state
 assert_total               = 1*DIGIT      ; lifetime asserts (restarts)
 ep_duration_ms             = 1*DIGIT      ; last episode duration
 ep_peak_depth              = 1*DIGIT      ; worst backlog during last episode
@@ -650,7 +658,7 @@ retry_from_map_total       = 1*DIGIT      ; outer re-merges (real congestion pas
 zmq_backoff_max_ms         = 1*DIGIT      ; max backoff on the retry path
 ```
 
-*Example STATE_DB record (excerpt — the complete field set is the ABNF above; §13.1 #11 governs the full published record):*
+*Example STATE_DB record (excerpt — the complete field set is the ABNF above; §13.1 #12 governs the full published record):*
 
 ```json
 {
@@ -684,14 +692,16 @@ assert_total               0
 ```
 
 **`health` state machine:** `OK` (draining freely, no open episode) → `CONGESTED` (an episode is
-open — failure persisted past the inner absorber + first outer backoff) → `STALLED`
-(`last_success_age_sec` approaching `tFailMs` — heading to assert) → `RECOVERED` (episode just
-closed; sticky for one publish, then `OK`).
+open — failure persisted past the inner absorber + first outer backoff) → `STALLED` (work is
+pending and the worst table's stuck age has reached `warnFraction` × `tFailMs` — heading to assert)
+→ `RECOVERED` (the unhealthy period just ended; reported for one publish, then `OK`). When several
+conditions hold, the published state follows the precedence `STALLED` > `CONGESTED` > `RECOVERED` >
+`OK`.
 
 #### 9.3.2 Sticky assert record
 
 Written once at death into the route-stat table so post-restart triage sees **why** it died (STATE_DB
-survives an fpmsyncd container bounce): `assert_last_ts`, `assert_last_reason`
+survives a bgp container restart): `assert_last_ts`, `assert_last_reason`
 (`STUCK_TIMEOUT` / `DEPTH_OVERFLOW`), `assert_last_depth`, `assert_last_stuck_ms`.
 
 **Timestamp convention.** Absolute wall-clock stamps (`assert_last_ts`) are human-readable UTC
@@ -705,19 +715,25 @@ table or configuration change (§9.3), and consumers that ignore them are unaffe
 
 ## 10. Warmboot and Fastboot Design Impact
 
-Warmboot and fastboot are **mutually exclusive** with the ZMQ route path. The combination is
-validated at startup and rejected, so a warm or fast restart runs on the existing Redis producer
-path and behaves exactly as it does today. This change therefore touches only fpmsyncd's
-steady-state ZMQ producer path and adds nothing to the boot critical chain.
+The coalescer serves the steady-state route path and stands aside for warm restart.
 
-The exclusion matches the deployment target. This design serves topologies that carry redundancy: a
-device is drained before a reboot and its peers carry the traffic, so the requirement stops at cold
-restart. Warm and fast restart on the ZMQ route path is parked as a future enhancement (§14).
+| fpmsyncd start | Route-table writer | Coalescing |
+|---|---|---|
+| Cold | Send thread (coalescer started) | On |
+| Warm | Main thread — reconcile, then steady state | Off for the process lifetime |
+
+On a warm start fpmsyncd retires the coalescer before the reconcile window opens. Retiring drains
+pending entries best-effort and stops the send thread; entries it cannot deliver are counted in
+`routes_lost_total`. Reconcile then owns the route tables and writes through the ZMQ producer
+directly, exactly as the warm-restart path does without this design. The change therefore adds
+nothing to the boot critical chain.
+
+The design targets T1 and above (§2). On those tiers a device is drained before a reboot and its
+peers carry the traffic.
 
 One cold-restart property belongs here: the coalescing map is process memory and stays unpersisted
-by design. On restart zebra re-drives the full RIB, so routes pending in the map at exit are
-re-delivered by that replay (§7.6). The sticky assert record persists in STATE_DB; other telemetry
-gauges reset.
+by design. After a restart the RIB replay re-delivers every route, including those pending in the
+map at exit (§7.6). The sticky assert record persists in STATE_DB; other telemetry gauges reset.
 
 ---
 
@@ -742,7 +758,7 @@ unbounded RSS ratchet.
 
 - **Distinct-prefix floods are bounded by assert, not coalescing.** When every key differs,
   coalescing collapses nothing; a sustained flood past `mMax` becomes an observable assert + restart
-  (recovered by zebra's full re-drive, §7.6), not a silent drop. This is a deliberate design boundary
+  (recovered by the RIB replay, §7.6), not a silent drop. This is a deliberate design boundary
   (§5.3 non-goal 1): a bounded, observable, self-healing failure is preferred over the silent
   divergence it replaces.
 - **Reclaim is decay-based, not immediate.** Free pages are returned on the allocator's schedule
@@ -759,10 +775,8 @@ unbounded RSS ratchet.
   is free of the defect this design fixes.
 - **No user config surface.** Retuning the knobs (§9.3) requires a build; there is no runtime
   control. Deliberate — §5.3 non-goal 5.
-- **Warm and fast restart exclude the ZMQ route path.** A device that needs warm or fast restart
-  runs on the Redis producer path and keeps its existing behavior (§10). Enabling both is rejected
-  at startup, so the conflict surfaces at configuration time. Support on the ZMQ path is future
-  work (§14).
+- **Warm restart runs without coalescing.** A warm-started fpmsyncd writes the route tables on the
+  main thread for its whole lifetime (§10); coalescing returns at the next cold start.
 
 ---
 
@@ -774,24 +788,24 @@ The code changes ship with unit tests that verify the following behaviors:
 
 | # | Behavior verified | Covers |
 |---|---|---|
-| 1 | A backlog larger than one batch drains as multiple bounded wire messages, each within the size ceiling. | R5, §7.4–7.5 |
+| 1 | A backlog larger than one batch drains as multiple bounded wire messages, losslessly and in full. | R5, §7.4 |
 | 2 | Repeated updates to the same key collapse to a single wire update, keeping the latest. | R4, §7.2 |
-| 3 | Sustained churn on one route table does not starve delivery of the other. | §7.2 |
-| 4 | A failed batch is re-merged into the map without overwriting a newer update that arrived for the same key. | R2, §7.3/§7.6 |
-| 5 | A transient send blip is absorbed and does **not** open a congestion episode. | §7.6 |
-| 6 | A field-less update (indistinguishable from a delete on the wire) is dropped at ingest and logged, leaving the rest of the batch intact. | §7.6 |
-| 7 | With the ZMQ path disabled, no coalescer and no send thread are created and writes take the original producer path. | R12, §7.1 |
-| 8 | Enabling the ZMQ route path together with warm or fast restart is rejected at startup, so the send thread stays the sole ZMQ writer. | §7.1, §10 |
-| 9 | Routes accepted into the map but not yet dispatched are still resident, and undispatched, when the coalescer is destroyed. | R1, §7.6 |
-| 10 | The lifetime assert count survives a restart via the sticky STATE_DB record. | R6, §9.3.2 |
-| 11 | The published route-stat record contains exactly the documented fields. | R8, §9.3.1 |
-| 12 | Absolute timestamps are published as human-readable UTC strings, not epoch integers. | R8, §9.3.2 |
-| 13 | With STATE_DB unreachable at startup, fpmsyncd starts and delivers routes; telemetry publication resumes once STATE_DB is reachable. | R9, §9.3 |
-| 14 | A stalled table trips its own assert while the other table keeps draining, and an idle table gets its full stuck budget on a first failure. | §7.6 |
-| 15 | A zero chunk-size configuration is clamped to one entry at construction, so every drain makes progress. | §7.4 |
+| 3 | An arbitrary interleaving of sets and deletes converges to each key's final state. | R1, §7.2 |
+| 4 | One drain cycle covers both route tables, is bounded under churn, and carries any remainder to the next cycle. | §7.2, §7.4 |
+| 5 | A transient send blip is absorbed in place and keeps the batch; a congestion episode opens on the second consecutive failure. | R2, §7.6 |
+| 6 | A failed batch is re-merged into the map without overwriting a newer update that arrived for the same key. | R2, §7.3 |
+| 7 | A field-less update (indistinguishable from a delete on the wire) is dropped at ingest and logged, leaving other routes intact. | §7.6 |
+| 8 | Starting and stopping the send thread is idempotent; stop drains the map, and entries it cannot deliver are counted in `routes_lost_total`. | R1, §7.1, §10 |
+| 9 | The assert path fires on the time trigger and on the depth trigger. | R6, §7.6 |
+| 10 | A stalled table trips its own assert while the other table keeps draining, and an idle table gets its full stuck budget on a first failure. | §7.6 |
+| 11 | The lifetime assert count is restored from the sticky STATE_DB record after a restart. | R6, §9.3.2 |
+| 12 | The published route-stat record carries the documented fields, including derived `health` across an episode opening and closing. | R8, §9.3.1 |
+| 13 | A zero chunk-size configuration is clamped to one entry, so every drain makes progress. | §7.4 |
+| 14 | The default configuration carries the bounded inner-retry caps wired into the send path. | §7.6 |
 
 R7 and R11 (heap) are proved by the allocator A/B in §13.2; R10 is carried by the `swss-common`
-change's own tests, since the guard it adds is route-agnostic by construction (§7.11).
+change's own tests, since the send-path change is route-agnostic by construction (§7.11). The
+ZMQ-disabled path is covered by §13.3 #8.
 
 ### 13.2 Component A/B benchmark design
 
@@ -836,17 +850,17 @@ legacy vs expected:
 |---|---|---|---|
 | 1 | Burst past SNDHWM (tens of thousands of routes) | silent drop; ASIC route count < RIB, no signal | no drop; ASIC route count reconciles to RIB; `routes_lost_total == 0` |
 | 2 | Same-key churn (ECMP next-hop flap) | N per-prefix messages | coalesced; `routes_coalesced_total` > 0; convergence unchanged |
-| 3 | Sustained consumer stall (> `tFailMs`) | silent divergence | sticky assert record written; container bounce; zebra's re-drive repairs |
+| 3 | Sustained consumer stall (> `tFailMs`) | silent divergence | sticky assert record written; bgp container restarts; RIB replay repairs |
 | 4 | **Recovery of undispatched routes:** stall delivery so routes are parked in the map, confirm they are resident and not yet dispatched, then kill fpmsyncd | routes acknowledged to zebra but never sent are lost | after restart the routes are present in the ASIC and the RIB and FIB counts agree |
 | 5 | Sustained route churn concurrent with label-route updates | — | label-route delivery latency stays bounded (no cross-table starvation) |
 | 6 | Steady-state churn over hours (RSS watch) | RSS ratchets up → OOM-restart | RSS plateaus across bursts |
-| 7 | Image upgrade old→new, restart | N/A | no crash; routes relearned via zebra's re-drive; no route loss |
+| 7 | Image upgrade old→new, restart | N/A | no crash; routes relearned via the RIB replay; no route loss |
 | 8 | ZMQ route path disabled | — | behavior identical to the pre-change image |
 
 Scenario 4 is the load-bearing one for the no-drop guarantee, and it needs a real control plane:
-routes parked in the map have already been acknowledged to zebra, so recovery depends on zebra's
-unconditional full re-drive (§7.6) rather than on any resend by fpmsyncd. A unit test cannot
-demonstrate that without assuming it.
+routes parked in the map have already been acknowledged to zebra, so recovery depends on the bgp
+container restart and the RIB replay that follows it (§7.6). It is proved end to end on a real
+control plane.
 
 On-box verification: `sonic-db-cli STATE_DB HGETALL "FPMSYNCD_ROUTE_STAT_TABLE|global"`; compare
 `show ip route` count vs the ASIC route count. These scenarios are implemented as `sonic-mgmt` test
@@ -864,9 +878,6 @@ Future **design** increments (not a fix backlog):
 2. **Allocator decay tuning.** Shortening jemalloc's decay intervals lowers the transient RSS peak
    without changing resting RSS (Appendix A.2). If peak RSS becomes a constraint on a
    memory-tight platform, tune decay then — it needs no code change.
-3. **Warm and fast restart on the ZMQ route path.** The current requirement covers topologies that
-   carry redundancy, where a device is drained before a reboot (§10). A deployment that needs warm
-   reboot on the ZMQ path would extend this design with a reconcile hand-off to the send thread.
 
 ---
 
@@ -874,7 +885,9 @@ Future **design** increments (not a fix backlog):
 
 - [sonic-buildimage #28369 — fpmsyncd drops route updates under burst](https://github.com/sonic-net/sonic-buildimage/issues/28369)
 - [sonic-buildimage #28245 — fpmsyncd heap RSS ratchet](https://github.com/sonic-net/sonic-buildimage/issues/28245)
-- [sonic-swss-common #1233 — generic ZMQ send-path overflow guard and retry config](https://github.com/sonic-net/sonic-swss-common/pull/1233) (§7.11)
+- [sonic-swss-common #1233 — ZMQ send-path blip absorber, back-pressure counters and inner retry cap](https://github.com/sonic-net/sonic-swss-common/pull/1233) (§7.11)
+- [sonic-swss #4855 — fpmsyncd coalescing send thread](https://github.com/sonic-net/sonic-swss/pull/4855) (§7.11)
+- [sonic-swss #4993 — fpmsyncd jemalloc background reclaim](https://github.com/sonic-net/sonic-swss/pull/4993) (§7.11)
 - [sonic-net/SONiC #2328 — consumer-side (orchagent) route ingestion design](https://github.com/sonic-net/SONiC/pull/2328), implemented in
   [sonic-swss-common #1187](https://github.com/sonic-net/sonic-swss-common/pull/1187) and
   [sonic-swss #4564](https://github.com/sonic-net/sonic-swss/pull/4564) (complementary; §7.9)
